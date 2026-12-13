@@ -23,13 +23,24 @@ data class DraftPage(
 
     fun render(sourceBitmap: Bitmap): Bitmap {
         val rectified = DocumentProcessor.rectify(sourceBitmap, quad, filter, turns)
+        var rendered = rectified
         return try {
-            val trimmed = DocumentProcessor.trim(rectified, trim)
-            if (trimmed !== rectified) rectified.recycle()
-            trimmed
+            rendered = DocumentProcessor.trim(rectified, trim)
+            if (rendered !== rectified) rectified.recycle()
+            DocumentProcessor.sharpenText(rendered, filter)
+            rendered
         } catch (exception: Exception) {
-            rectified.recycle()
+            rendered.recycle()
             throw exception
+        }
+    }
+
+    internal fun renderFromSource(): Bitmap {
+        val sourceBitmap = loadSource()
+        return try {
+            render(sourceBitmap)
+        } finally {
+            sourceBitmap.recycle()
         }
     }
 

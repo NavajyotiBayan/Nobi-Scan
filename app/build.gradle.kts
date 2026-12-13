@@ -5,6 +5,8 @@ plugins {
 }
 
 val githubUpdates = providers.gradleProperty("nobi.githubUpdates").map(String::toBooleanStrict).orElse(true)
+val releaseVersionCode = providers.gradleProperty("nobi.versionCode").map(String::toInt).orElse(10006)
+val releaseVersionName = providers.gradleProperty("nobi.versionName").orElse("1.0.0")
 
 android {
     namespace = "com.nobi.scan"
@@ -14,8 +16,8 @@ android {
         applicationId = "com.nobi.scan"
         minSdk = 32
         targetSdk = 36
-        versionCode = 10005
-        versionName = "1.0.0-rc6"
+        versionCode = releaseVersionCode.get()
+        versionName = releaseVersionName.get()
 
         buildConfigField("boolean", "GITHUB_UPDATES", githubUpdates.get().toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

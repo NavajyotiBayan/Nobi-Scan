@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.ClipData
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
@@ -76,33 +75,11 @@ class DocumentLibrary(private val context: Context) {
     fun draftPage(bitmap: Bitmap): File {
         val file = File.createTempFile("scan-", ".jpg", context.cacheDir)
         try {
-            file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 93, it)) }
+            file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)) }
             return file
         } catch (exception: Exception) {
             file.delete()
             throw exception
-        }
-    }
-
-    fun saveDraft(pages: List<DraftPage>, name: String): File {
-        val rendered = mutableListOf<File>()
-        try {
-            for (page in pages) {
-                val source = page.loadSource()
-                try {
-                    val corrected = page.render(source)
-                    try {
-                        rendered.add(draftPage(corrected))
-                    } finally {
-                        corrected.recycle()
-                    }
-                } finally {
-                    source.recycle()
-                }
-            }
-            return save(rendered, name)
-        } finally {
-            rendered.forEach { it.delete() }
         }
     }
 
@@ -155,14 +132,14 @@ class DocumentLibrary(private val context: Context) {
         return if (file.renameTo(target)) null else "Could not rename this PDF."
     }
 
-    private fun save(pages: List<File>, name: String): File {
+    fun saveDraft(pages: List<DraftPage>, name: String): File {
         require(pages.isNotEmpty())
         val temporary = newOutput(name)
         try {
             val document = PdfDocument()
             try {
-                pages.forEachIndexed { index, file ->
-                    val bitmap = checkNotNull(BitmapFactory.decodeFile(file.path))
+                pages.forEachIndexed { index, draft ->
+                    val bitmap = draft.renderFromSource()
                     try {
                         val portrait = bitmap.height >= bitmap.width
                         val width = if (portrait) 595 else 842

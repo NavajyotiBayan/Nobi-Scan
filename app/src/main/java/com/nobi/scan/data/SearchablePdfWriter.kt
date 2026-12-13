@@ -1,7 +1,6 @@
 package com.nobi.scan.data
 
 import android.content.Context
-import android.graphics.Bitmap
 import com.nobi.scan.ocr.OcrLanguage
 import com.nobi.scan.ocr.OcrWord
 import com.nobi.scan.ocr.OfflineOcr
@@ -36,7 +35,7 @@ internal object SearchablePdfWriter {
             for ((index, draft) in pages.withIndex()) {
                 coroutineContext.ensureActive()
                 onPage(index + 1)
-                val bitmap = correctedPage(draft)
+                val bitmap = draft.renderFromSource()
                 try {
                     val words = OfflineOcr.detectWords(context, bitmap, language)
                     val paper = if (bitmap.height >= bitmap.width) PDRectangle.A4
@@ -65,15 +64,6 @@ internal object SearchablePdfWriter {
             coroutineContext.ensureActive()
             document.save(output)
             pagesWithText
-        }
-    }
-
-    private fun correctedPage(draft: DraftPage): Bitmap {
-        val source = draft.loadSource()
-        return try {
-            draft.render(source)
-        } finally {
-            source.recycle()
         }
     }
 

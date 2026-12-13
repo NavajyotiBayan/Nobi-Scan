@@ -9,7 +9,8 @@
 
 | Channel | Build | Package |
 | --- | --- | --- |
-| Stable candidate | [`1.0.0-rc6`](https://github.com/NavajyotiBayan/Nobi-Scan/releases/tag/v1.0.0-rc6) | `com.nobi.scan` |
+| Stable | [`1.0.0`](https://github.com/NavajyotiBayan/Nobi-Scan/releases/tag/v1.0.0) | `com.nobi.scan` |
+| Previous candidate | [`1.0.0-rc6`](https://github.com/NavajyotiBayan/Nobi-Scan/releases/tag/v1.0.0-rc6) | `com.nobi.scan` |
 | Alpha tester | `1.0-alpha21` | `com.nobi.scan.alpha` |
 
 Download the signed APK, checksums, and matching source from [GitHub Releases](https://github.com/NavajyotiBayan/Nobi-Scan/releases). The supplied APKs target ARM64 devices running Android 12L or later. Alpha and Stable can be installed side by side. Each keeps its own library.

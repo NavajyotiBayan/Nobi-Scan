@@ -1,9 +1,12 @@
 package com.nobi.scan.ui.camera
 
-import android.util.Size
 import android.os.SystemClock
+import android.util.Size
+import android.view.GestureDetector
+import android.view.MotionEvent
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
@@ -12,14 +15,23 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -28,13 +40,15 @@ import com.nobi.scan.cv.DocumentDetector
 import com.nobi.scan.cv.QuadStabilizer
 import com.nobi.scan.ui.camera.components.DocumentQuadData
 import java.util.concurrent.Executors
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun CameraPreviewView(
     onCameraReady: (Camera?, ImageCapture?) -> Unit,
     onQuadDetected: (DocumentQuadData, AutoCaptureFrame) -> Unit,
     onCameraError: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    focusEnabled: Boolean = true
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -47,7 +61,30 @@ internal fun CameraPreviewView(
     val ready by rememberUpdatedState(onCameraReady)
     val detected by rememberUpdatedState(onQuadDetected)
     val showError by rememberUpdatedState(onCameraError)
-    AndroidView(factory = { previewView }, modifier = modifier.fillMaxSize())
+    val canFocus by rememberUpdatedState(focusEnabled)
+    var focusIndicator by remember(previewView) { mutableStateOf<FocusIndicator?>(null) }
+    LaunchedEffect(focusIndicator) {
+        if (focusIndicator?.succeeded != null) {
+            delay(900L)
+            focusIndicator = null
+        }
+    }
+
+    Box(modifier.fillMaxSize()) {
+        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+        focusIndicator?.let { indicator ->
+            Canvas(Modifier.matchParentSize()) {
+                val color = when (indicator.succeeded) {
+                    true -> Color(0xFF96EDB5)
+                    false -> Color(0xFFFFCF82)
+                    null -> Color.White
+                }
+                val radius = 20.dp.toPx()
+                drawCircle(Color.Black.copy(alpha = .7f), radius, indicator.point, style = Stroke(4.dp.toPx()))
+                drawCircle(color, radius, indicator.point, style = Stroke(2.dp.toPx()))
+            }
+        }
+    }
 
     DisposableEffect(previewView, lifecycleOwner) {
         val executor = Executors.newSingleThreadExecutor()
@@ -57,12 +94,53 @@ internal fun CameraPreviewView(
         val stabilizer = QuadStabilizer()
         var disposed = false
         var provider: ProcessCameraProvider? = null
+        var boundCamera: Camera? = null
+        var focusRequestId = 0
+        var tappedPoint: Offset? = null
+        val tapGesture = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(event: MotionEvent): Boolean = true
+
+            override fun onSingleTapUp(event: MotionEvent): Boolean {
+                tappedPoint = Offset(event.x, event.y)
+                return true
+            }
+        })
+        previewView.contentDescription = "Focus camera"
+        previewView.setOnTouchListener { view, event ->
+            val handled = tapGesture.onTouchEvent(event)
+            if (tappedPoint != null) view.performClick()
+            handled
+        }
+        previewView.setOnClickListener {
+            val point = tappedPoint ?: Offset(previewView.width / 2f, previewView.height / 2f)
+            tappedPoint = null
+            val camera = boundCamera ?: return@setOnClickListener
+            if (!canFocus || previewView.previewStreamState.value != PreviewView.StreamState.STREAMING) {
+                return@setOnClickListener
+            }
+            val meteringPoint = previewView.meteringPointFactory.createPoint(point.x, point.y)
+            val action = FocusMeteringAction.Builder(
+                meteringPoint, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            ).build()
+            if (!camera.cameraInfo.isFocusMeteringSupported(action)) return@setOnClickListener
+
+            val requestId = ++focusRequestId
+            focusIndicator = FocusIndicator(point, succeeded = null)
+            val result = camera.cameraControl.startFocusAndMetering(action)
+            result.addListener({
+                if (!disposed && requestId == focusRequestId) {
+                    val succeeded = runCatching { result.get().isFocusSuccessful }.getOrDefault(false)
+                    focusIndicator = FocusIndicator(point, succeeded)
+                }
+            }, mainExecutor)
+        }
+
         val preview = Preview.Builder().build()
         val capture = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setFlashMode(ImageCapture.FLASH_MODE_OFF)
             .setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(
-                ResolutionStrategy(Size(2560, 1920), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                ResolutionStrategy(Size(4208, 3120), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
             ).build())
             .build()
         val analysis = ImageAnalysis.Builder()
@@ -131,6 +209,7 @@ internal fun CameraPreviewView(
                             .addUseCase(preview).addUseCase(capture).addUseCase(analysis).build()
                         val camera = cameraProvider.bindToLifecycle(lifecycleOwner,
                             CameraSelector.DEFAULT_BACK_CAMERA, group)
+                        boundCamera = camera
                         ready(camera, capture)
                     } catch (exception: Exception) {
                         android.util.Log.w("NobiScan", "Could not start camera", exception)
@@ -142,6 +221,9 @@ internal fun CameraPreviewView(
 
         onDispose {
             disposed = true
+            previewView.setOnTouchListener(null)
+            previewView.setOnClickListener(null)
+            focusIndicator = null
             ready(null, null)
             analysis.clearAnalyzer()
             provider?.unbind(preview, capture, analysis)
@@ -150,6 +232,7 @@ internal fun CameraPreviewView(
     }
 }
 
+private data class FocusIndicator(val point: Offset, val succeeded: Boolean?)
 
 // Sample the middle of the frame to detect exposure changes and movement in the scene.
 private fun sampleLuminance(pixels: ByteArray, width: Int, height: Int): IntArray =

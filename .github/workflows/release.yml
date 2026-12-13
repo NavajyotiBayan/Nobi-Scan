@@ -1,0 +1,351 @@
+name: Build, Tag & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (leave empty to use v<versionName> from app/build.gradle.kts)'
+        required: false
+        default: ''
+      version_code:
+        description: 'Android versionCode override (leave empty to use app/build.gradle.kts)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark release as prerelease'
+        type: choice
+        options:
+          - auto
+          - 'false'
+          - 'true'
+        default: auto
+      notes_file:
+        description: 'Path to release notes markdown file'
+        required: false
+        default: '.github/RELEASE_NOTES.md'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      create_tag: ${{ steps.plan.outputs.create_tag }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version_name: ${{ steps.plan.outputs.version_name }}
+      version_code: ${{ steps.plan.outputs.version_code }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      notes_file: ${{ steps.plan.outputs.notes_file }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve release plan and validate signing secrets
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_NOTES_FILE: ${{ inputs.notes_file }}
+          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.RELEASE_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS != '' }}
+          HAS_KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD != '' }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          gradle_path = "app/build.gradle.kts"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          m_code = re.search(r'releaseVersionCode.*?\.orElse\((\d+)\)', text, re.S) or re.search(r'versionCode\s*=\s*(\d+)', text)
+          m_name = re.search(r'releaseVersionName.*?\.orElse\("([^"]+)"\)', text, re.S) or re.search(r'versionName\s*=\s*"([^"]+)"', text)
+          if not m_code or not m_name:
+              sys.exit("Could not parse versionCode / versionName from app/build.gradle.kts")
+
+          file_code = int(m_code.group(1))
+          file_name = m_name.group(1)
+          stable_re = re.compile(r'^v\d+\.\d+\.\d+(?:-rc\d+)?$')
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+
+          def out(k, v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{k}={v}\n")
+
+          def tag_exists(tag):
+              res = subprocess.run(
+                  ["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"],
+                  capture_output=True, text=True, check=True
+              )
+              return bool(res.stdout.strip())
+
+          should_release = False
+          create_tag = False
+          tag = ""
+          version_name = ""
+          version_code = file_code
+
+          if event == "push" and ref.startswith("refs/tags/"):
+              tag = ref_name
+              if not stable_re.match(tag):
+                  sys.exit(f"Tag '{tag}' does not match GitHubUpdates.STABLE_TAG (vX.Y.Z or vX.Y.Z-rcN).")
+              version_name = tag[1:]
+              if version_name != file_name:
+                  sys.exit(f"Tag '{tag}' version ({version_name}) does not match app/build.gradle.kts versionName ({file_name}).")
+              should_release = True
+              create_tag = False
+
+          elif event == "workflow_dispatch":
+              tag = os.environ["INPUT_TAG"].strip() or f"v{file_name}"
+              if not stable_re.match(tag):
+                  sys.exit(f"Tag '{tag}' does not match GitHubUpdates.STABLE_TAG (vX.Y.Z or vX.Y.Z-rcN).")
+              version_name = tag[1:]
+              raw_code = os.environ["INPUT_VERSION_CODE"].strip()
+              version_code = int(raw_code) if raw_code else file_code
+              create_tag = not tag_exists(tag)
+              should_release = True
+
+          elif event == "push" and ref == "refs/heads/main":
+              before = os.environ["BEFORE_SHA"]
+              current = os.environ["CURRENT_SHA"]
+              if before and not before.startswith("0000000"):
+                  diff = subprocess.check_output(["git", "diff", "--name-only", before, current], text=True)
+              else:
+                  diff = subprocess.check_output(["git", "diff-tree", "--no-commit-id", "--name-only", "-r", current], text=True)
+              changed_files = [line.strip() for line in diff.splitlines() if line.strip()]
+              candidate_tag = f"v{file_name}"
+              if gradle_path in changed_files and stable_re.match(candidate_tag) and not tag_exists(candidate_tag):
+                  tag = candidate_tag
+                  version_name = file_name
+                  version_code = file_code
+                  create_tag = True
+                  should_release = True
+              else:
+                  print(f"Skipping automatic release on main push (changed={gradle_path in changed_files}, tag={candidate_tag}, exists={tag_exists(candidate_tag)}).")
+                  should_release = False
+
+          if should_release:
+              if version_code <= 10005:
+                  sys.exit(f"versionCode ({version_code}) must be greater than previous release 1.0.0-rc6 (10005).")
+              missing = [
+                  name for flag, name in [
+                      ("HAS_KEYSTORE", "RELEASE_KEYSTORE_BASE64"),
+                      ("HAS_STORE_PASS", "RELEASE_KEYSTORE_PASSWORD"),
+                      ("HAS_KEY_ALIAS", "RELEASE_KEY_ALIAS"),
+                      ("HAS_KEY_PASS", "RELEASE_KEY_PASSWORD"),
+                  ] if os.environ.get(flag) != "true"
+              ]
+              if missing:
+                  sys.exit(
+                      "Missing GitHub Actions signing secrets: " + ", ".join(missing) +
+                      ". Configure the Stable signing certificate (SHA-256 1b934cc443db8c4da59e14f3a2ffd82a9165c8db09a4846a78a0ef169d55883f) before releasing."
+                  )
+
+          mode = os.environ.get("INPUT_PRERELEASE", "auto") or "auto"
+          if mode == "auto":
+              prerelease = "true" if "-rc" in tag else "false"
+          else:
+              prerelease = mode
+
+          notes_file = os.environ.get("INPUT_NOTES_FILE", ".github/RELEASE_NOTES.md") or ".github/RELEASE_NOTES.md"
+
+          out("should_release", "true" if should_release else "false")
+          out("create_tag", "true" if create_tag else "false")
+          out("tag", tag)
+          out("version_name", version_name)
+          out("version_code", str(version_code))
+          out("prerelease", prerelease)
+          out("notes_file", notes_file)
+          PY
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 37 and Build Tools 36.0.0
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-37" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests, release lint, and build release APK
+        env:
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+        run: |
+          ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease \
+            -Pnobi.versionCode="$VERSION_CODE" \
+            -Pnobi.versionName="$VERSION_NAME"
+
+      - name: Sign, verify alignment, check certificate, and package update metadata
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+          EXPECTED_SHA256: ${{ vars.EXPECTED_SIGNER_SHA256 || '1b934cc443db8c4da59e14f3a2ffd82a9165c8db09a4846a78a0ef169d55883f' }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          mkdir -p "$OUT_DIR"
+          KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+
+          UNSIGNED_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "No release APK found under app/build/outputs/apk/release" >&2
+            exit 1
+          fi
+
+          APK_NAME="NobiScan-${TAG}-arm64.apk"
+          SIGNED_APK="$OUT_DIR/$APK_NAME"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --ks-pass env:RELEASE_KEYSTORE_PASSWORD \
+            --key-pass env:RELEASE_KEY_PASSWORD \
+            --out "$SIGNED_APK" \
+            "$UNSIGNED_APK"
+
+          CERT_INFO=$("$BUILD_TOOLS/apksigner" verify --print-certs "$SIGNED_APK")
+          echo "$CERT_INFO"
+          ACTUAL_SHA256=$(printf '%s\n' "$CERT_INFO" | sed -n 's/.*SHA-256 digest: \([0-9a-fA-F]\{64\}\).*/\1/p' | awk 'NR==1 { print tolower($0) }')
+          if [ "$ACTUAL_SHA256" != "$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')" ]; then
+            echo "Signing certificate mismatch! Expected $EXPECTED_SHA256, got $ACTUAL_SHA256" >&2
+            exit 1
+          fi
+
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$SIGNED_APK"
+
+          BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$SIGNED_APK")
+          PKG_LINE=$(printf '%s\n' "$BADGING" | awk '/^package:/ { print; exit }')
+          echo "$PKG_LINE"
+          grep -q "name='com.nobi.scan'" <<< "$PKG_LINE"
+          grep -q "versionCode='${VERSION_CODE}'" <<< "$PKG_LINE"
+          grep -q "versionName='${VERSION_NAME}'" <<< "$PKG_LINE"
+
+          APK_BYTES=$(stat -c%s "$SIGNED_APK")
+          if [ "$APK_BYTES" -gt 209715200 ]; then
+            echo "APK size ($APK_BYTES bytes) exceeds GitHubUpdates MAX_APK_BYTES (200 MiB)" >&2
+            exit 1
+          fi
+
+          APK_SHA256=$(sha256sum "$SIGNED_APK" | awk '{print $1}')
+          cat > "$OUT_DIR/update.json" <<EOF
+          {
+            "versionName": "$VERSION_NAME",
+            "versionCode": $VERSION_CODE,
+            "apk": "$APK_NAME",
+            "sha256": "$APK_SHA256"
+          }
+          EOF
+
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" "update.json" > SHA256SUMS.txt)
+          cat "$OUT_DIR/update.json"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-keystore.jks"
+
+      - name: Create and push git tag
+        if: needs.prepare.outputs.create_tag == 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Nobi Scan $VERSION_NAME" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          NOTES_FILE: ${{ needs.prepare.outputs.notes_file }}
+        run: |
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          APK_NAME="NobiScan-${TAG}-arm64.apk"
+
+          NOTES_ARGS=()
+          if [ -f "$NOTES_FILE" ]; then
+            NOTES_ARGS+=(--notes-file "$NOTES_FILE")
+          else
+            NOTES_ARGS+=(--generate-notes)
+          fi
+
+          PRE_ARGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            PRE_ARGS+=(--prerelease)
+          else
+            PRE_ARGS+=(--prerelease=false --latest)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$OUT_DIR/$APK_NAME" \
+              "$OUT_DIR/update.json" \
+              "$OUT_DIR/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "$TAG" \
+              --title "Nobi Scan $VERSION_NAME" \
+              "${NOTES_ARGS[@]}" \
+              "${PRE_ARGS[@]}"
+          else
+            gh release create "$TAG" \
+              "$OUT_DIR/$APK_NAME" \
+              "$OUT_DIR/update.json" \
+              "$OUT_DIR/SHA256SUMS.txt" \
+              --title "Nobi Scan $VERSION_NAME" \
+              "${NOTES_ARGS[@]}" \
+              "${PRE_ARGS[@]}"
+          fi

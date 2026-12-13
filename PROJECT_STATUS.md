@@ -1,5 +1,23 @@
 # Nobi Scan project status
 
+## 1.0.0 public release preparation
+
+- Version bumped to `1.0.0` (`versionCode` `10006`) for the public release on `com.nobi.scan`, enabling automatic GitHub updates for all `1.0.0+` releases (new Stable signing certificate SHA-256 `1b934cc443db8c4da59e14f3a2ffd82a9165c8db09a4846a78a0ef169d55883f`; previous RC6 testers fresh-install `1.0.0`).
+- Camera capture uses high-resolution still negotiation (`4208 × 3120` target, `4096 × 3072` on Moto Edge 30), tap-to-focus with status indicator, and off-main-thread JPEG region decode/orientation. Rectified pages cap at 3508 px on the long edge and 9 MP total.
+- Upgraded scanning filters (`Original`, `Document`, `Vivid`, `Grayscale`, `B&W`) with multi-scale illumination normalization, chromatic white balance, shadow-ink recovery, bleed-through suppression, color-safe separable text sharpening, and a live-thumbnail filter strip in Review scan.
+- Added automated GitHub Actions CI (`ci.yml`) and tag/release (`release.yml`) workflows that test, lint, build, sign with the Stable app-signing certificate, verify 16 KB alignment and signer SHA-256, generate `update.json` and `SHA256SUMS.txt`, tag, and publish GitHub Releases.
+- Verified 32 JVM unit tests across 6 suites (`DocumentFilterPipelineTest`, `TextSharpnessTest`, `GrayPageEnhancementTest`, `PageTrimTest`, `AutoCaptureGateTest`, `GitHubUpdatesTest`) and live `com.nobi.scan.filtertest` smoke tests on Moto Edge 30.
+
+## December 2026 scan quality test build
+
+Testing remains in progress before public release. The test build separates from Stable as `com.nobi.scan.filtertest` and was installed on a Moto Edge 30. On this device CameraX previously negotiated a 1600 × 1200 still despite 4096 × 3072 being available. Requesting a 4208 × 3120 still produced a negotiated 4096 × 3072 capture. The viewport crop in the live test measured 2572 × 4096 after orientation. The review page preserves more small-print detail, and the user confirmed that a live Original scan looks sharper. Tap-to-focus with a brief focus status indicator is included. Capture decode, viewport cropping, and right-angle rotation run off the main thread. Rectified pages now cap at 3508 pixels on the long edge and nine million pixels total.
+
+Grayscale uses a restrained tonal adjustment and Document estimates the page background to even out uneven lighting. Document and Grayscale receive bounded text sharpening after crop and straighten. Ordinary PDF export renders from its source page without an intermediate corrected-JPEG encode and decode. Searchable PDF export uses the same shared page renderer and geometry. A synthetic shadow test saved on the phone reduced the two-sided paper brightness difference from 83 gray levels to under one while preserving faint gray swatches. A synthetic fine-text export reduced measured 10–90% dark-edge width from 1.997 to 1.779 px and faint-edge width from 1.418 to 1.320 px with the same local contrast. The new filters and sharpening passed 21 JVM unit tests. These measurements cover imported synthetic images and PDFs, not capture focus or all paper types.
+
+The Adobe Scan comparison PDF from December 12 has one portrait page at 595 × 776 pt. The matching live Nobi test PDF uses a fixed 595 × 842 pt A4 page. Nobi currently centers the corrected image with a 12 pt minimum inset. This makes its saved page less tightly filled, although the two PDFs alone cannot establish that their input photos show precisely the same physical page or that their detected paper boundaries differ. A borderless or aspect-matched export is a candidate follow-up after reviewing the two rendered page images side by side. Keep this comparison separate from detector accuracy until the matching original photos are verified.
+
+The latest isolated debug APK is `app/build/outputs/apk/debug/app-debug.apk`. It is not a release build and remains installed beside Stable as `com.nobi.scan.filtertest`. The portable JDK 17, Android SDK 37, Build Tools 36, Gradle 9.4.1 and debug application-ID suffix setup are under the ignored `dist/nobi-build-toolchain` directory. Build and test with the repository's documented release commands before promoting changes to a public candidate.
+
 ## RC6 automatic update test rebuild
 
 The rebuild retains Stable package `com.nobi.scan` and RC6 version code 10005. It checks GitHub on each fresh app launch. The automatic prompt is offered once per newer version and the manual About check remains available. The changelog shown in the app comes from the GitHub Release description. Use `artifacts/RELEASE_NOTES.md` for this rebuild's release notes.

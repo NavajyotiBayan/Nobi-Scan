@@ -3,7 +3,6 @@ package com.nobi.scan.cv
 import android.graphics.Bitmap
 import com.nobi.scan.ui.camera.components.DocumentQuadData
 import com.nobi.scan.ui.camera.components.QuadPoint
-import org.opencv.android.OpenCVLoader
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint
@@ -18,17 +17,6 @@ data class PreviewDetection(val quad: DocumentQuadData, val hasFourCorners: Bool
 
 class DocumentDetector {
 
-    companion object {
-        private val available by lazy {
-            try {
-                OpenCVLoader.initLocal()
-            } catch (exception: LinkageError) {
-                android.util.Log.w("NobiScan", "OpenCV unavailable", exception)
-                false
-            }
-        }
-    }
-
     /**
      * Real-time detector for camera preview YUV Y-plane luminance frames.
      */
@@ -38,7 +26,7 @@ class DocumentDetector {
         height: Int,
         rotationDegrees: Int
     ): PreviewDetection {
-        if (!available || width < 32 || height < 32 || yBytes.size < width * height) {
+        if (!OpenCvRuntime.available || width < 32 || height < 32 || yBytes.size < width * height) {
             return PreviewDetection(DocumentQuadData.defaultGuide(), false)
         }
 
@@ -153,7 +141,7 @@ class DocumentDetector {
     fun detectFromBitmap(bitmap: Bitmap): DocumentQuadData {
         val w = bitmap.width
         val h = bitmap.height
-        if (!available || w < 32 || h < 32) return DocumentQuadData.fullPage()
+        if (!OpenCvRuntime.available || w < 32 || h < 32) return DocumentQuadData.fullPage()
 
         // Downscale to max dimension 800 for instant ~15ms processing
         val maxDim = 800

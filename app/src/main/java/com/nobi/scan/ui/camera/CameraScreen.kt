@@ -4,10 +4,14 @@ import com.nobi.scan.ui.components.rememberNobiHaptics
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapRegionDecoder
+import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.ImageDecoder
+import android.graphics.Rect
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -28,7 +32,9 @@ import androidx.compose.runtime.mutableStateListOf
 import com.nobi.scan.data.DocumentLibrary
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.widget.Toast
@@ -100,6 +106,7 @@ import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
 import com.nobi.scan.R
+import com.nobi.scan.BuildConfig
 import com.nobi.scan.ui.camera.components.DocumentQuadData
 import com.nobi.scan.ui.camera.components.DocumentQuadOverlay
 import com.nobi.scan.ui.crop.CropEditor
@@ -109,6 +116,7 @@ import com.nobi.scan.ui.theme.LocalNobiPalette
 import com.nobi.scan.ui.theme.AccentBlue
 import com.nobi.scan.ui.theme.DarkBackground
 import com.nobi.scan.ui.theme.LiquidPurplePrimary
+import java.io.IOException
 
 enum class ScannerScreenState {
     CAMERA,
@@ -324,15 +332,18 @@ internal fun CameraScreen(
         }
 
         triggerPhotoCapture(capture, context, onFailure = ::captureFailed) { bitmap ->
-            scope.launch {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                var addedToReview = false
                 try {
                     reviewPreparedPage(addDraftPage(bitmap, replacementIndex), bitmap)
+                    addedToReview = true
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (exception: Exception) {
                     captureFailed()
                     Toast.makeText(context, "Could not prepare capture", Toast.LENGTH_SHORT).show()
                 } finally {
+                    if (!addedToReview) bitmap.recycle()
                     busy = false
                 }
             }
@@ -637,7 +648,8 @@ internal fun CameraScreen(
                                 cameraUnavailable = true
                                 Toast.makeText(context, "Camera unavailable. You can import an image.",
                                     Toast.LENGTH_LONG).show()
-                            }
+                            },
+                            focusEnabled = !busy
                         )
 
                         // Dynamic Scanning Quad Overlay (Fed by OpenCV Detector)
@@ -924,36 +936,74 @@ private fun triggerPhotoCapture(
     onFailure: () -> Unit,
     onSuccess: (Bitmap) -> Unit
 ) {
+    val mainExecutor = ContextCompat.getMainExecutor(context)
+    fun reportFailure(message: String) {
+        mainExecutor.execute {
+            onFailure()
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     capture.takePicture(
-        ContextCompat.getMainExecutor(context),
+        Dispatchers.Default.asExecutor(),
         object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
-                try {
-                    val rotation = image.imageInfo.rotationDegrees
-                    val fullBitmap = image.toBitmap()
-                    val crop = image.cropRect
-                    val rawBitmap = Bitmap.createBitmap(fullBitmap, crop.left, crop.top, crop.width(), crop.height())
-                    if (rawBitmap !== fullBitmap) fullBitmap.recycle()
-                    val rotatedBitmap = if (rotation != 0) {
-                        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                        Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
-                    } else {
-                        rawBitmap
-                    }
-                    if (rotatedBitmap !== rawBitmap) rawBitmap.recycle()
-                    onSuccess(rotatedBitmap)
+                val bitmap = try {
+                    decodeCapturedPage(image)
                 } catch (e: Exception) {
-                    onFailure()
-                    Toast.makeText(context, "Capture error: ${e.message}", Toast.LENGTH_SHORT).show()
+                    reportFailure("Capture error: ${e.message}")
+                    return
                 } finally {
                     image.close()
                 }
+                mainExecutor.execute { onSuccess(bitmap) }
             }
 
             override fun onError(exception: ImageCaptureException) {
-                onFailure()
-                Toast.makeText(context, "Camera error: ${exception.message}", Toast.LENGTH_SHORT).show()
+                reportFailure("Camera error: ${exception.message}")
             }
         }
     )
+}
+
+private fun decodeCapturedPage(image: ImageProxy): Bitmap {
+    val visible = image.cropRect
+    val crop = decodeJpegRegion(image, visible)
+    val source = crop ?: image.toBitmap()
+    val bounds = if (crop != null) Rect(0, 0, crop.width, crop.height) else visible
+    val rotation = image.imageInfo.rotationDegrees
+    val transform = if (rotation == 0) null else Matrix().apply { setRotate(rotation.toFloat()) }
+    val page = try {
+        Bitmap.createBitmap(
+            source, bounds.left, bounds.top, bounds.width(), bounds.height(), transform, false
+        )
+    } catch (exception: Exception) {
+        source.recycle()
+        throw exception
+    }
+    if (page !== source) source.recycle()
+    if (BuildConfig.DEBUG) {
+        Log.d("NobiScan", "Still ${image.width}x${image.height}, page ${page.width}x${page.height}")
+    }
+    return page
+}
+
+private fun decodeJpegRegion(image: ImageProxy, crop: Rect): Bitmap? {
+    if (image.format != ImageFormat.JPEG) return null
+    val buffer = image.planes[0].buffer.duplicate().apply { rewind() }
+    val encoded = ByteArray(buffer.remaining()).also { buffer.get(it) }
+    val decoder = try {
+        BitmapRegionDecoder.newInstance(encoded, 0, encoded.size)
+    } catch (_: IOException) {
+        return null
+    }
+    return try {
+        if (crop.right <= decoder.width && crop.bottom <= decoder.height) {
+            decoder.decodeRegion(crop, null)
+        } else {
+            null
+        }
+    } finally {
+        decoder.recycle()
+    }
 }

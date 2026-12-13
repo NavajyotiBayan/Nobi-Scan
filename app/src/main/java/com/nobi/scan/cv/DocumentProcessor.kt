@@ -3,8 +3,6 @@ package com.nobi.scan.cv
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import com.nobi.scan.ui.camera.components.DocumentQuadData
@@ -13,16 +11,54 @@ import com.nobi.scan.data.TrimRegion
 import com.nobi.scan.data.straightenScale
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
-enum class DocumentFilter(val label: String, val saturation: Float, val contrast: Float) {
-    ORIGINAL("Original", 1f, 1f),
-    GRAYSCALE("Grayscale", 0f, 1f),
-    DOCUMENT("Document", 0f, 1.6f),
-    VIVID("Vivid", 1.35f, 1.16f)
+enum class DocumentFilter(val label: String) {
+    ORIGINAL("Original"),
+    DOCUMENT("Document"),
+    VIVID("Vivid"),
+    GRAYSCALE("Grayscale"),
+    BLACK_AND_WHITE("B&W")
 }
 
 object DocumentProcessor {
-    fun rectify(source: Bitmap, quad: DocumentQuadData, filter: DocumentFilter, turns: Int): Bitmap {
+    private const val MAX_PAGE_EDGE = 3508f
+    private const val MAX_PAGE_PIXELS = 9_000_000f
+
+    fun rectify(source: Bitmap, quad: DocumentQuadData, filter: DocumentFilter, turns: Int): Bitmap =
+        rectifyScaled(source, quad, filter, turns, MAX_PAGE_EDGE, MAX_PAGE_PIXELS)
+
+    internal fun rectifyPreviewBase(
+        source: Bitmap,
+        quad: DocumentQuadData,
+        turns: Int,
+        edit: PageTrim,
+        maxEdge: Float = 180f
+    ): Bitmap {
+        val rectified = rectifyScaled(source, quad, DocumentFilter.ORIGINAL, turns, maxEdge, maxEdge * maxEdge)
+        return try {
+            val trimmed = trim(rectified, edit)
+            if (trimmed !== rectified) rectified.recycle()
+            trimmed
+        } catch (exception: RuntimeException) {
+            rectified.recycle()
+            throw exception
+        }
+    }
+
+    internal fun applyFilterAndSharpen(page: Bitmap, filter: DocumentFilter) {
+        GrayPageEnhancement.enhance(page, filter)
+        sharpenText(page, filter)
+    }
+
+    private fun rectifyScaled(
+        source: Bitmap,
+        quad: DocumentQuadData,
+        filter: DocumentFilter,
+        turns: Int,
+        maxEdge: Float,
+        maxPixels: Float
+    ): Bitmap {
         val corners = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
         val points = FloatArray(8)
         corners.forEachIndexed { index, point ->
@@ -41,7 +77,7 @@ object DocumentProcessor {
 
         val width = maxOf(length(0, 1), length(3, 2))
         val height = maxOf(length(0, 3), length(1, 2))
-        val scale = minOf(1f, 2600f / maxOf(width, height))
+        val scale = minOf(1f, maxEdge / maxOf(width, height), sqrt(maxPixels / (width * height)))
         val outputWidth = (width * scale).roundToInt().coerceAtLeast(1)
         val outputHeight = (height * scale).roundToInt().coerceAtLeast(1)
         val w = outputWidth.toFloat()
@@ -52,34 +88,32 @@ object DocumentProcessor {
             floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h), 0, 4
         ))
 
-        val tone = ColorMatrix().apply { setSaturation(filter.saturation) }
-        val contrast = filter.contrast
-        val bias = 128f * (1f - contrast)
-        tone.postConcat(ColorMatrix(floatArrayOf(
-            contrast, 0f, 0f, 0f, bias,
-            0f, contrast, 0f, 0f, bias,
-            0f, 0f, contrast, 0f, bias,
-            0f, 0f, 0f, 1f, 0f
-        )))
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = ColorMatrixColorFilter(tone) }
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
         val swapped = turns % 2 != 0
         val output = Bitmap.createBitmap(
             if (swapped) outputHeight else outputWidth,
             if (swapped) outputWidth else outputHeight,
             Bitmap.Config.ARGB_8888
         )
-        Canvas(output).apply {
-            drawColor(Color.WHITE)
-            when (turns % 4) {
-                1 -> translate(h, 0f)
-                2 -> translate(w, h)
-                3 -> translate(0f, w)
+        try {
+            Canvas(output).apply {
+                drawColor(Color.WHITE)
+                when (turns % 4) {
+                    1 -> translate(h, 0f)
+                    2 -> translate(w, h)
+                    3 -> translate(0f, w)
+                }
+                rotate(turns * 90f)
+                drawBitmap(source, transform, paint)
             }
-            rotate(turns * 90f)
-            drawBitmap(source, transform, paint)
+            GrayPageEnhancement.enhance(output, filter)
+            return output
+        } catch (exception: RuntimeException) {
+            output.recycle()
+            throw exception
         }
-        return output
     }
+
     fun trim(source: Bitmap, edit: PageTrim): Bitmap {
         if (edit.region == TrimRegion() && edit.degrees == 0f) return source
         val region = edit.region
@@ -101,4 +135,13 @@ object DocumentProcessor {
         return output
     }
 
+    internal fun sharpenText(page: Bitmap, filter: DocumentFilter) {
+        when (filter) {
+            DocumentFilter.DOCUMENT -> TextSharpness.apply(page, strengthPercent = 55)
+            DocumentFilter.VIVID -> TextSharpness.apply(page, strengthPercent = 70)
+            DocumentFilter.GRAYSCALE -> TextSharpness.apply(page, strengthPercent = 40)
+            DocumentFilter.BLACK_AND_WHITE -> TextSharpness.apply(page, strengthPercent = 30)
+            DocumentFilter.ORIGINAL -> Unit
+        }
+    }
 }

@@ -1,18 +1,28 @@
 package com.nobi.scan.ui.filter
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import com.nobi.scan.ui.components.rememberNobiHaptics
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import com.nobi.scan.cv.DocumentProcessor
 import com.nobi.scan.data.DraftPage
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -82,16 +92,53 @@ internal fun FilterScreen(
         if (!visible) thumbnails.scrollToItem(selectedIndex)
     }
     var filtersOpen by remember { mutableStateOf(false) }
-    var processedBitmap by remember(rawBitmap, page) { mutableStateOf<Bitmap?>(null) }
+    var processedBitmap by remember(rawBitmap, page.source.path) { mutableStateOf<Bitmap?>(null) }
+    var renderFailed by remember(rawBitmap, page) { mutableStateOf(false) }
     var processing by remember(rawBitmap, page) { mutableStateOf(true) }
 
     LaunchedEffect(rawBitmap, page) {
-        processedBitmap = try {
+        renderFailed = false
+        processing = true
+        val result = try {
             withContext(Dispatchers.Default) { page.render(rawBitmap) }
         } catch (invalid: IllegalArgumentException) {
             null
         }
+        if (result != null) {
+            processedBitmap = result
+        } else {
+            processedBitmap = null
+            renderFailed = true
+        }
         processing = false
+    }
+
+    val filterPreviews by produceState<Map<DocumentFilter, Bitmap>>(
+        emptyMap(),
+        rawBitmap, page.source.path, page.quad, page.turns, page.trim
+    ) {
+        value = withContext(Dispatchers.Default) {
+            try {
+                val base = DocumentProcessor.rectifyPreviewBase(
+                    rawBitmap, page.quad, page.turns, page.trim, maxEdge = 160f
+                )
+                try {
+                    buildMap {
+                        for (option in DocumentFilter.entries) {
+                            val copy = base.copy(Bitmap.Config.ARGB_8888, true) ?: continue
+                            if (option != DocumentFilter.ORIGINAL) {
+                                DocumentProcessor.applyFilterAndSharpen(copy, option)
+                            }
+                            put(option, copy)
+                        }
+                    }
+                } finally {
+                    base.recycle()
+                }
+            } catch (_: IllegalArgumentException) {
+                emptyMap()
+            }
+        }
     }
 
     val canSave = !saving && !processing && processedBitmap != null
@@ -125,7 +172,7 @@ internal fun FilterScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                val reviewHeight = maxHeight.coerceAtLeast(448.dp)
+                val reviewHeight = maxHeight.coerceAtLeast(if (filtersOpen) 540.dp else 448.dp)
                 Column(
                     Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).height(reviewHeight),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -136,8 +183,9 @@ internal fun FilterScreen(
                         }
                         Column(Modifier.weight(1f)) {
                             Text("Review scan", style = MaterialTheme.typography.titleLarge, color = palette.ink)
-                            Text("Page ${selectedIndex + 1} of ${pages.size}",
-                                style = MaterialTheme.typography.bodyMedium, color = palette.mutedInk)
+                            Text("Page ${selectedIndex + 1} of ${pages.size} · ${filter.label}",
+                                style = MaterialTheme.typography.bodyMedium, color = palette.mutedInk,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
@@ -156,7 +204,7 @@ internal fun FilterScreen(
                         )
                         if (processing) {
                             CircularProgressIndicator(color = palette.accent)
-                        } else if (processedBitmap == null) {
+                        } else if (renderFailed || processedBitmap == null) {
                             Text("Adjust the crop corners and try again.", color = palette.ink)
                         }
                     }
@@ -248,30 +296,95 @@ internal fun FilterScreen(
                             TextButton(modifier = Modifier.weight(1f).heightIn(min = 48.dp), onClick = haptics.onTap(onRotate), enabled = !saving, colors = toolColors, contentPadding = PaddingValues(4.dp)) {
                                 ReviewToolLabel(Icons.AutoMirrored.Filled.RotateRight, "Rotate")
                             }
-                            Box(Modifier.weight(1f)) {
-                                TextButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), contentPadding = PaddingValues(4.dp), onClick = haptics.onTap { filtersOpen = true }, enabled = !saving, colors = toolColors) {
-                                    ReviewToolLabel(Icons.Default.FilterList, "Filters")
-                                }
-                                DropdownMenu(expanded = filtersOpen, onDismissRequest = haptics.onTap { filtersOpen = false }) {
-                                    DocumentFilter.entries.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = { Text(option.label) },
-                                            trailingIcon = if (option == filter) {
-                                                { Icon(Icons.Default.Check, "Selected") }
-                                            } else null,
-                                            onClick = {
-                                                if (option != filter) {
-                                                    haptics.step()
-                                                    onFilterChange(option)
-                                                }
-                                                filtersOpen = false
-                                            }
-                                        )
-                                    }
-                                }
+                            val filterColors = ButtonDefaults.textButtonColors(
+                                contentColor = if (filtersOpen) palette.accent else palette.ink,
+                                disabledContentColor = palette.mutedInk.copy(alpha = .5f)
+                            )
+                            TextButton(
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(4.dp),
+                                onClick = haptics.onTap { filtersOpen = !filtersOpen },
+                                enabled = !saving,
+                                colors = filterColors
+                            ) {
+                                ReviewToolLabel(Icons.Default.FilterList, "Filters")
                             }
                             TextButton(modifier = Modifier.weight(1f).heightIn(min = 48.dp), onClick = haptics.onTap(onDelete), enabled = !saving, colors = toolColors, contentPadding = PaddingValues(4.dp)) {
                                 ReviewToolLabel(Icons.Default.DeleteOutline, "Delete")
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = filtersOpen,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth().selectableGroup(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                            ) {
+                                items(DocumentFilter.entries, key = { it.name }) { option ->
+                                    val selected = option == filter
+                                    val shape = RoundedCornerShape(12.dp)
+                                    val preview = filterPreviews[option]
+                                    Column(
+                                        Modifier.width(72.dp).clip(shape)
+                                            .background(palette.surface.copy(alpha = if (selected) .92f else .65f))
+                                            .border(
+                                                width = if (selected) 2.dp else 1.dp,
+                                                color = if (selected) palette.accent else palette.rim.copy(alpha = .5f),
+                                                shape = shape
+                                            )
+                                            .selectable(selected, enabled = !saving, role = Role.RadioButton) {
+                                                if (!selected) {
+                                                    haptics.step()
+                                                    onFilterChange(option)
+                                                }
+                                            }
+                                            .padding(4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Box(
+                                            Modifier.height(50.dp).fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                                .background(Color.White),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            preview?.let { image ->
+                                                Image(
+                                                    remember(image) { image.asImageBitmap() },
+                                                    contentDescription = null,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    contentScale = ContentScale.Fit
+                                                )
+                                            }
+                                            if (selected) {
+                                                Box(
+                                                    Modifier.align(Alignment.TopEnd).padding(3.dp)
+                                                        .size(16.dp).clip(RoundedCornerShape(50))
+                                                        .background(palette.accent),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Check,
+                                                        contentDescription = null,
+                                                        tint = palette.onAccent,
+                                                        modifier = Modifier.size(11.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            option.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) palette.accent else palette.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
                             }
                         }
 
