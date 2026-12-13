@@ -1,8 +1,12 @@
 package com.nobi.scan.update
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -26,6 +30,17 @@ internal data class GitHubUpdate(
     val sha256: String,
     val notes: String
 )
+
+internal sealed interface UpdateDownloadResult {
+    data class ReadyToInstall(val apk: File) : UpdateDownloadResult
+    data class SavedToDownloadsForReinstall(val displayPath: String, val uri: Uri?) : UpdateDownloadResult
+}
+
+internal enum class SignerCheckOutcome {
+    READY_TO_INSTALL,
+    REINSTALL_PUBLIC_FROM_DOWNLOADS,
+    REJECT
+}
 
 internal class UpdateUnavailable(message: String) : IOException(message)
 
@@ -67,11 +82,12 @@ internal class GitHubUpdates(private val context: Context) {
         newest
     }
 
-    suspend fun download(update: GitHubUpdate, progress: (Float) -> Unit): File = withContext(Dispatchers.IO) {
+    suspend fun download(update: GitHubUpdate, progress: (Float) -> Unit): UpdateDownloadResult = withContext(Dispatchers.IO) {
         if (!cache.isDirectory && !cache.mkdirs()) throw IOException("Could not create update cache.")
         cache.listFiles()?.filter { it.extension in setOf("part", "apk") }?.forEach { it.delete() }
         val temporary = File.createTempFile("download-", ".part", cache)
         val target = File(cache, update.apkName)
+        var keepTarget = false
         try {
             val digest = MessageDigest.getInstance("SHA-256")
             val job = coroutineContext
@@ -81,26 +97,65 @@ internal class GitHubUpdates(private val context: Context) {
             ensureActive()
             // Parse with the APK suffix for OEM package parsers. The file stays private until verified.
             if (!temporary.renameTo(target)) throw IOException("Could not stage the update.")
-            verifyArchive(target, update)
-            target
-        } catch (exception: Exception) {
-            target.delete()
-            throw exception
+            when (verifyArchive(target, update)) {
+                SignerCheckOutcome.READY_TO_INSTALL -> {
+                    keepTarget = true
+                    UpdateDownloadResult.ReadyToInstall(target)
+                }
+                SignerCheckOutcome.REINSTALL_PUBLIC_FROM_DOWNLOADS -> {
+                    val (savedName, savedUri) = saveApkToDownloads(target, update.apkName)
+                    UpdateDownloadResult.SavedToDownloadsForReinstall("Downloads/$savedName", savedUri)
+                }
+                SignerCheckOutcome.REJECT -> {
+                    throw IOException("The APK does not match this installation.")
+                }
+            }
         } finally {
             temporary.delete()
+            if (!keepTarget) target.delete()
         }
     }
 
-    private fun verifyArchive(file: File, update: GitHubUpdate) {
+    private fun verifyArchive(file: File, update: GitHubUpdate): SignerCheckOutcome {
         val archive = packageManager.getPackageArchiveInfo(file.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
             ?: throw IOException("Android could not read the downloaded APK.")
         if (archive.packageName != context.packageName || archive.longVersionCode != update.versionCode ||
             archive.versionName != update.tag.removePrefix("v") ||
             archive.longVersionCode <= installed.longVersionCode ||
-            (archive.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) > Build.VERSION.SDK_INT ||
-            !signersMatch(archive.signingInfo?.apkContentsSigners?.map { it.toCharsString() }.orEmpty(),
-                installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }.orEmpty())) {
+            (archive.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) > Build.VERSION.SDK_INT
+        ) {
             throw IOException("The APK does not match this installation.")
+        }
+        val matched = signersMatch(
+            archive.signingInfo?.apkContentsSigners?.map { it.toCharsString() }.orEmpty(),
+            installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }.orEmpty()
+        )
+        return classifySignerOutcome(update.tag, matched)
+    }
+
+    private fun saveApkToDownloads(source: File, preferredName: String): Pair<String, Uri> {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, preferredName)
+            put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Could not save the update to Downloads.")
+        try {
+            (resolver.openOutputStream(uri, "wt")
+                ?: throw IOException("Could not write the update to Downloads.")).use { output ->
+                source.inputStream().use { input -> input.copyTo(output) }
+            }
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            val actualName = resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: preferredName
+            return actualName to uri
+        } catch (exception: Exception) {
+            resolver.delete(uri, null, null)
+            throw exception
         }
     }
 
@@ -191,6 +246,15 @@ internal class GitHubUpdates(private val context: Context) {
             tag: String, versionName: String, apk: String, hash: String, code: Long, minimumCode: Long
         ): Boolean = STABLE_TAG.matches(tag) && versionName == tag.removePrefix("v") &&
             apk == "NobiScan-$tag-arm64.apk" && SHA256.matches(hash) && code > minimumCode
+
+        internal fun isPublicReleaseTag(tag: String): Boolean =
+            STABLE_TAG.matches(tag) && !tag.contains("-rc")
+
+        internal fun classifySignerOutcome(tag: String, signersMatched: Boolean): SignerCheckOutcome = when {
+            signersMatched -> SignerCheckOutcome.READY_TO_INSTALL
+            isPublicReleaseTag(tag) -> SignerCheckOutcome.REINSTALL_PUBLIC_FROM_DOWNLOADS
+            else -> SignerCheckOutcome.REJECT
+        }
 
         private val DOWNLOAD_HOSTS = setOf("api.github.com", "github.com", "release-assets.githubusercontent.com",
             "objects.githubusercontent.com")

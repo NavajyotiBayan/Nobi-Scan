@@ -1,11 +1,13 @@
 package com.nobi.scan.update
 
+import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.text.format.Formatter
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
 
 internal class UpdateControls(private val context: Context, private val scope: CoroutineScope) {
     private val client = GitHubUpdates(context)
@@ -44,6 +47,8 @@ internal class UpdateControls(private val context: Context, private val scope: C
         private set
     var downloaded by mutableStateOf<File?>(null)
         private set
+    var reinstallNotice by mutableStateOf<UpdateDownloadResult.SavedToDownloadsForReinstall?>(null)
+        private set
 
     fun check(manual: Boolean) {
         if (manual) visible = true
@@ -53,7 +58,10 @@ internal class UpdateControls(private val context: Context, private val scope: C
         operation = scope.launch {
             try {
                 val candidate = client.check()
-                if (candidate != available) downloaded = null
+                if (candidate != available) {
+                    downloaded = null
+                    reinstallNotice = null
+                }
                 available = candidate
                 status = if (available == null) "You’re up to date." else "Update available"
                 if (!manual && shouldOfferUpdate(candidate?.versionCode, preferences.getLong("offered_code", 0))) {
@@ -71,21 +79,33 @@ internal class UpdateControls(private val context: Context, private val scope: C
         }
     }
 
-    fun download(onReady: () -> Unit) {
+    fun download(onReady: () -> Unit, onSavedToDownloads: () -> Unit) {
         val update = available ?: return
         if (busy) return
         downloaded = null
+        reinstallNotice = null
         busy = true
         progress = 0f
         status = "Downloading update…"
         operation = scope.launch {
             try {
-                downloaded = client.download(update) { progress = it }
-                status = "Download verified. Ready to install."
-                onReady()
+                when (val result = client.download(update) { progress = it }) {
+                    is UpdateDownloadResult.ReadyToInstall -> {
+                        downloaded = result.apk
+                        status = "Download verified. Ready to install."
+                        onReady()
+                    }
+                    is UpdateDownloadResult.SavedToDownloadsForReinstall -> {
+                        reinstallNotice = result
+                        status = "Saved to ${result.displayPath}"
+                        onSavedToDownloads()
+                    }
+                }
             } catch (exception: CancellationException) {
                 status = "Download cancelled."
                 throw exception
+            } catch (exception: IOException) {
+                status = exception.message?.takeIf { it.isNotBlank() } ?: "Could not verify or download the update."
             } catch (_: Exception) {
                 status = "Could not verify or download the update."
             } finally {
@@ -93,6 +113,32 @@ internal class UpdateControls(private val context: Context, private val scope: C
                 busy = false
             }
         }
+    }
+
+    fun openDownloads(activity: Context) {
+        val candidates = listOf(
+            Intent(DownloadManager.ACTION_VIEW_DOWNLOADS),
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(
+                    Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload"),
+                    "vnd.android.document/directory"
+                ),
+            Intent(Intent.ACTION_GET_CONTENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/vnd.android.package-archive")
+        )
+        for (intent in candidates) {
+            if (activity !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                activity.startActivity(intent)
+                return
+            } catch (_: ActivityNotFoundException) {
+                continue
+            } catch (_: SecurityException) {
+                continue
+            }
+        }
+        Toast.makeText(activity, "Open your file manager and check Downloads.", Toast.LENGTH_LONG).show()
     }
 
     fun install(activity: Context) {
@@ -149,25 +195,46 @@ internal fun UpdateDialog(controls: UpdateControls) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val haptics = rememberNobiHaptics()
     val update = controls.available
+    val reinstall = controls.reinstallNotice
     LaunchedEffect(update?.versionCode) {
         update?.let { controls.markOffered(it.versionCode) }
     }
     AlertDialog(
         onDismissRequest = haptics.onTap(controls::close),
-        title = { Text(if (update == null) "App updates" else "Nobi Scan ${update.tag.removePrefix("v")} available") },
+        title = {
+            Text(
+                when {
+                    reinstall != null -> "Install public release ${update?.tag?.removePrefix("v").orEmpty()}"
+                    update == null -> "App updates"
+                    else -> "Nobi Scan ${update.tag.removePrefix("v")} available"
+                }
+            )
+        },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(controls.status)
-                if (update != null) {
-                    Text("Download · ${Formatter.formatFileSize(context, update.bytes)}")
-                    Text("What’s new", style = MaterialTheme.typography.titleSmall)
-                    Text(update.notes.ifBlank { "This release has no changelog." })
-                }
-                controls.progress?.let { fraction ->
-                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                if (reinstall != null) {
+                    Text(
+                        "This public release uses a different signing key than your current build, so it cannot overwrite this app directly."
+                    )
+                    Text("Saved to ${reinstall.displayPath}")
+                    Text(
+                        "1. Export any saved PDFs you want to keep.\n" +
+                            "2. Uninstall this version.\n" +
+                            "3. Open Downloads in your file manager and install the public release APK."
+                    )
+                } else {
+                    Text(controls.status)
+                    if (update != null) {
+                        Text("Download · ${Formatter.formatFileSize(context, update.bytes)}")
+                        Text("What’s new", style = MaterialTheme.typography.titleSmall)
+                        Text(update.notes.ifBlank { "This release has no changelog." })
+                    }
+                    controls.progress?.let { fraction ->
+                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                    }
                 }
             }
         },
@@ -175,6 +242,7 @@ internal fun UpdateDialog(controls: UpdateControls) {
             TextButton(onClick = haptics.onTap(controls::close)) {
                 Text(when {
                     controls.progress != null -> "Cancel download"
+                    reinstall != null -> "Close"
                     update != null -> "Later"
                     else -> "Close"
                 })
@@ -186,15 +254,30 @@ internal fun UpdateDialog(controls: UpdateControls) {
                 enabled = !controls.busy,
                 onClick = haptics.onTap {
                     when {
+                        reinstall != null -> controls.openDownloads(context)
                         ready -> controls.install(context)
-                        update != null -> controls.download {
-                            haptics.confirm()
-                            controls.install(context)
-                        }
+                        update != null -> controls.download(
+                            onReady = {
+                                haptics.confirm()
+                                controls.install(context)
+                            },
+                            onSavedToDownloads = {
+                                haptics.confirm()
+                                controls.openDownloads(context)
+                            }
+                        )
                         else -> controls.check(manual = true)
                     }
                 }
-            ) { Text(if (ready || update != null) "Install now" else "Check again") }
+            ) {
+                Text(
+                    when {
+                        reinstall != null -> "Open Downloads"
+                        ready || update != null -> "Install now"
+                        else -> "Check again"
+                    }
+                )
+            }
         }
     )
 }

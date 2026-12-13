@@ -1,5 +1,6 @@
 package com.nobi.scan.update
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,5 +37,18 @@ class GitHubUpdatesTest {
         assertFalse(signersMatch(listOf("different"), listOf("first")))
         assertFalse(signersMatch(listOf("first"), listOf("first", "second")))
         assertFalse(signersMatch(emptyList(), emptyList()))
+    }
+
+    @Test
+    fun transfersOnlyMismatchedPublicReleasesToDownloads() {
+        assertTrue(GitHubUpdates.isPublicReleaseTag("v1.0.0"))
+        assertTrue(GitHubUpdates.isPublicReleaseTag("v1.2.0"))
+        assertFalse(GitHubUpdates.isPublicReleaseTag("v1.0.0-rc6"))
+        assertFalse(GitHubUpdates.isPublicReleaseTag("v1.0-alpha21"))
+
+        assertEquals(SignerCheckOutcome.READY_TO_INSTALL, GitHubUpdates.classifySignerOutcome("v1.0.1", signersMatched = true))
+        assertEquals(SignerCheckOutcome.READY_TO_INSTALL, GitHubUpdates.classifySignerOutcome("v1.0.0-rc7", signersMatched = true))
+        assertEquals(SignerCheckOutcome.REINSTALL_PUBLIC_FROM_DOWNLOADS, GitHubUpdates.classifySignerOutcome("v1.0.0", signersMatched = false))
+        assertEquals(SignerCheckOutcome.REJECT, GitHubUpdates.classifySignerOutcome("v1.0.0-rc7", signersMatched = false))
     }
 }
